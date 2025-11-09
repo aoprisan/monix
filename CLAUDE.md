@@ -122,6 +122,432 @@ Each cross-compiled module has:
 - `js/src/main/scala` - Scala.js-specific code
 - Per-version sources: `scala-2`, `scala-2.12`, `scala-2.13`, `scala-3`
 
+## ASCII Architecture Diagrams
+
+### Full Module Dependency Architecture
+
+```
+┌─────────────────────────────────────────────────────────────────────────┐
+│                          MONIX ROOT (Aggregator)                         │
+└─────────────────────────────────────────────────────────────────────────┘
+                                      │
+        ┌─────────────────────────────┼─────────────────────────────┐
+        │                             │                             │
+        ▼                             ▼                             ▼
+┌──────────────────┐          ┌──────────────┐            ┌──────────────┐
+│  monix-reactive  │          │  monix-tail  │            │  monix-java  │
+│                  │          │              │            │  (JVM only)  │
+│  Observable[A]   │          │ Iterant[F,A] │            │              │
+│  Push-based      │          │ Pull-based   │            │ Java Interop │
+└────────┬─────────┘          └──────┬───────┘            └──────┬───────┘
+         │                           │                           │
+         │        ┌──────────────────┴────────┐                  │
+         │        │                           │                  │
+         ▼        ▼                           ▼                  ▼
+    ┌────────────────┐                ┌──────────────────────────────┐
+    │  monix-eval    │                │      monix-catnap            │
+    │                │                │                              │
+    │  Task[A]       │◄───────────────│  MVar, Semaphore,            │
+    │  Coeval[A]     │                │  CircuitBreaker, etc.        │
+    │                │                │  (Pure Cats-Effect)          │
+    └────────┬───────┘                └──────────────┬───────────────┘
+             │                                       │
+             │                 ┌─────────────────────┘
+             │                 │
+             ▼                 ▼
+    ┌────────────────────────────────────────────────┐
+    │          monix-execution                       │
+    │                                                │
+    │  Scheduler, Cancelable, CancelableFuture,     │
+    │  Local, ExecutionModel                        │
+    └────────┬───────────────────────┬────────────────┘
+             │                       │
+             ▼                       ▼
+    ┌────────────────┐      ┌─────────────────────┐
+    │ monix-exec-    │      │ monix-internal-     │
+    │ atomic         │      │ jctools (JVM only)  │
+    │                │      │                     │
+    │ Atomic refs    │      │ Shaded JCTools      │
+    └────────────────┘      └─────────────────────┘
+
+LEGEND:
+  │  = depends on
+  ◄  = uses/integrates with
+```
+
+### Task Execution Flow
+
+```
+User Code                 Task API              Internal RunLoop         Scheduler
+─────────                ──────────             ─────────────────        ──────────
+
+  val task =
+  Task.eval(compute)
+     │
+     │  .flatMap(x =>          ┌──────────────┐
+     │     Task(transform))    │ Task.FlatMap │
+     │                         │  (lazy ADT)  │
+     │                         └──────┬───────┘
+     │                                │
+     │  .runAsync ─────────────────►  │
+     │      (scheduler)               │
+     │                                │
+     │                         ┌──────▼────────────────┐
+     │                         │  TaskRunLoop.start    │
+     │                         │                       │
+     │                         │  Pattern match on     │
+     │                         │  Task variants        │
+     │                         └──────┬────────────────┘
+     │                                │
+     │                                │
+     │                         ┌──────▼────────────────┐
+     │                         │  Execute current      │───┐
+     │                         │  task frame           │   │
+     │                         └──────┬────────────────┘   │
+     │                                │                    │
+     │                                │                    │
+     │                         ┌──────▼────────────────┐   │ Loop
+     │                         │  Push continuations   │   │ (trampolined)
+     │                         │  onto call stack      │   │
+     │                         └──────┬────────────────┘   │
+     │                                │                    │
+     │                                │                    │
+     │                         ┌──────▼────────────────┐   │
+     │                         │  Need async boundary? │───┘
+     │                         │  - No: continue       │
+     │                         │  - Yes: schedule ────────────►  schedule()
+     │                         └──────┬────────────────┘              │
+     │                                │                               │
+     │                                │                    ┌──────────▼──────┐
+     │                         ┌──────▼────────────────┐   │ Execute on      │
+     │                         │  Task completed       │   │ thread pool     │
+     │                         │  Invoke callback      │◄──┤                 │
+     │  Callback ◄─────────────┤  with result          │   └─────────────────┘
+     │  invoked                └───────────────────────┘
+     ▼
+  Result
+```
+
+### Observable Subscription Flow
+
+```
+Producer Side                Observable Chain              Consumer Side
+─────────────               ─────────────────             ──────────────
+
+ Observable                 ┌──────────────────┐
+  .fromIterable(seq)        │ Observable[Int]  │
+     │                      │   (source)       │
+     │                      └────────┬─────────┘
+     │  .map(_ * 2)                  │
+     │                      ┌────────▼─────────┐
+     │                      │ MapObservable    │
+     │                      │  (operator)      │
+     │                      └────────┬─────────┘
+     │  .filter(_ > 5)               │
+     │                      ┌────────▼─────────┐
+     │                      │FilterObservable  │
+     │                      │  (operator)      │
+     │                      └────────┬─────────┘
+     │                               │
+     │  .subscribe(observer) ────────┘
+     │                               │
+     │                               │ SUBSCRIBE (upstream)
+     │                      ┌────────▼─────────┐
+     │                      │ Create operator  │
+     │                      │ chain (downstream│
+     │                      │ to upstream)     │
+     │                      └────────┬─────────┘
+     │                               │
+     │                      ┌────────▼──────────────────┐
+     │                      │ Call source.subscribe    │
+     │                      │ with chained observer     │
+     │                      └────────┬──────────────────┘
+     │                               │
+     │                               │ PRODUCE DATA (downstream)
+     │                      ┌────────▼──────────────────┐
+     │                      │ source.onNext(1)          │
+     │                      │   → map.onNext(2)         │
+     │                      │   → filter.onNext(drop)   │
+     │                      │                           │
+     │                      │ source.onNext(3)          │
+     │                      │   → map.onNext(6) ────────┼────► observer.onNext(6)
+     │                      │   → filter.onNext(pass)   │
+     │                      │                           │
+     │                      │ source.onComplete()       │
+     │                      │   → filter.onComplete()───┼────► observer.onComplete()
+     │                      └───────────────────────────┘
+     │
+     ▼
+Data flows downstream:
+onNext(value) → onNext(value) → ... → onComplete()
+
+Back-pressure flows upstream:
+request(n) ← request(n) ← ... ← subscriber
+```
+
+### Resource Management (Bracket) Flow
+
+```
+Acquire Phase         Use Phase            Release Phase          Error Handling
+─────────────        ───────────          ──────────────         ───────────────
+
+Task(openFile)
+     │
+     │ bracket
+     │
+     ▼
+┌─────────────────┐
+│ Execute acquire │
+│ (openFile)      │
+└────┬────────────┘
+     │
+     │ Success
+     ▼
+┌─────────────────┐
+│ Register        │
+│ finalizer to    │
+│ TaskConnection  │
+└────┬────────────┘
+     │
+     │ resource: File
+     │
+     ▼
+┌─────────────────┐         Error occurs
+│ Execute use     │              │
+│ (process file)  │──────────────┤
+└────┬────────────┘              │
+     │                           │
+     │ Success                   │ Failure(ex)
+     │                           │
+     ▼                           ▼
+┌─────────────────┐         ┌──────────────────┐
+│ Execute release │         │ Execute release  │
+│ (close file)    │         │ (close file)     │
+│ - always runs - │         │ - always runs -  │
+└────┬────────────┘         └────┬─────────────┘
+     │                           │
+     │ Release success           │ Release success
+     │                           │
+     ▼                           ▼
+Return use result           Re-raise exception
+
+GUARANTEES:
+- Release ALWAYS executes (even on cancel/error)
+- Acquire errors → no release
+- Use errors → release, then propagate error
+- Release errors → combined with use error (if any)
+
+Cancellation during use:
+┌─────────────────┐
+│ Task cancelled  │
+│ during use phase│
+└────┬────────────┘
+     │
+     ▼
+┌─────────────────┐
+│ Execute release │
+│ (cleanup)       │
+└────┬────────────┘
+     │
+     ▼
+ Return Cancelled
+```
+
+### Cancellation Flow
+
+```
+Main Task                  TaskConnection           Cancelable Token
+─────────                 ───────────────           ─────────────────
+
+runAsync(callback)
+     │
+     ▼
+┌──────────────────┐
+│ Create           │
+│ TaskConnection   │◄───────┐
+└────┬─────────────┘        │
+     │                      │ References
+     │                      │
+     ▼                      │
+┌──────────────────┐        │
+│ Start execution  │        │
+│ Store cancelable │────────┘
+│ in connection    │
+└────┬─────────────┘
+     │
+     │ (executing asynchronously...)
+     │
+     │                  User calls cancel()
+     │                           │
+     │                           ▼
+     │                  ┌─────────────────┐
+     │                  │ connection.     │
+     │                  │  cancel()       │
+     │                  └────┬────────────┘
+     │                       │
+     │                       ▼
+     │                  ┌─────────────────┐
+     │                  │ Set cancelled   │
+     │                  │ flag (atomic)   │
+     │                  └────┬────────────┘
+     │                       │
+     │                       ▼
+     │                  ┌─────────────────┐       ┌──────────────┐
+     │                  │ Invoke all      │──────►│ Cleanup      │
+     │                  │ registered      │       │ resources    │
+     │                  │ cancelables     │       └──────────────┘
+     │                  └────┬────────────┘
+     │                       │
+     ▼                       ▼
+Task checks connection    Cancellation
+before each step          complete
+     │
+     │ isCanceled?
+     │
+     ├─ Yes ──► Stop execution
+     │           Return Cancelled
+     │
+     └─ No ───► Continue
+
+CANCELLATION BOUNDARIES:
+- Before each flatMap
+- Before async operations
+- At user-defined checkpoints (Task.cancelBoundary)
+- Bracket release (non-cancellable)
+```
+
+### Scheduler Execution Model Flow
+
+```
+Task Submitted              Scheduler                Thread Pool           Execution
+───────────────            ──────────              ─────────────          ──────────
+
+task.executeOn(io)
+     │
+     ▼
+┌──────────────────┐
+│ executeOn        │
+│ wraps task       │
+└────┬─────────────┘
+     │
+     │ runAsync(scheduler)
+     │
+     ▼
+┌──────────────────┐
+│ Scheduler decides│
+│ execution model: │
+│ - Sync           │
+│ - Async          │       ┌────────────────┐
+│ - Batched        │──────►│ ExecutionModel │
+└────┬─────────────┘       └────────────────┘
+     │                            │
+     │                            │ Batched mode
+     │                            ▼
+     │                     ┌──────────────────┐
+     │                     │ Count operations │
+     │                     │ Batch size: 1024 │
+     │                     └────┬─────────────┘
+     │                          │
+     │                          │ Threshold reached?
+     │                          │
+     ▼                          ▼
+┌──────────────────┐     ┌─────────────────┐      ┌──────────────┐
+│ Execute on       │     │ Force async     │─────►│ Submit to    │
+│ current thread   │     │ boundary        │      │ thread pool  │
+│ (if sync model)  │     └─────────────────┘      └──────┬───────┘
+└──────────────────┘                                     │
+                                                         ▼
+                                                  ┌──────────────┐
+                                                  │ Thread picks │
+                                                  │ up work      │
+                                                  └──────┬───────┘
+                                                         │
+                                                         ▼
+                                                  ┌──────────────┐
+                                                  │ Execute      │
+                                                  │ Reset batch  │
+                                                  │ counter      │
+                                                  └──────────────┘
+
+EXECUTION MODELS:
+┌────────────────────────────────────────────────────────────┐
+│ SynchronousExecution:                                      │
+│   - All on current thread, no async boundaries             │
+│   - Used for pure CPU-bound operations                     │
+├────────────────────────────────────────────────────────────┤
+│ AlwaysAsyncExecution:                                      │
+│   - Every operation gets async boundary                    │
+│   - Prevents stack overflow, max fairness                  │
+├────────────────────────────────────────────────────────────┤
+│ BatchedExecution(n):                                       │
+│   - Run n operations, then async boundary (default: 1024) │
+│   - Balance between throughput and fairness                │
+└────────────────────────────────────────────────────────────┘
+```
+
+### Type Class Integration Flow
+
+```
+User Code              Monix Task            Cats Effect         Execution
+──────────            ────────────          ─────────────       ──────────
+
+Cats Effect polymorphic code:
+                     ┌──────────────────┐
+def process[F[_]:    │                  │
+  Concurrent]        │  Type class      │
+  (data: Data)       │  constraint      │
+     │               │                  │
+     │               └────────┬─────────┘
+     │                        │
+     │                        │ implicit resolution
+     │                        ▼
+     │               ┌────────────────────┐
+     │               │ Concurrent[Task]   │
+     │               │ instance from      │
+     │               │ CatsEffectForTask  │
+     │               └────────┬───────────┘
+     │                        │
+     │                        │ delegates to
+     │                        ▼
+     ▼               ┌────────────────────┐
+ process[Task](d)   │ Task native impl   │
+     │              │                    │
+     │              │ - async            │
+     │              │ - bracket          │
+     │              │ - cancelable       │
+     │              │ - start (fiber)    │
+     │              └────────┬───────────┘
+     │                       │
+     │                       │
+     ▼                       ▼
+┌──────────────────────────────────────┐
+│ Task execution with full semantics   │
+│ - Lazy evaluation                    │
+│ - Automatic trampolining              │
+│ - Optimized flatMap chain             │
+│ - Cancelation support                 │
+└──────────────────────────────────────┘
+
+Parallel execution via Cats:
+                     ┌──────────────────┐
+(task1, task2)       │ Parallel[Task]   │
+  .parMapN(_ + _)    │ instance         │
+     │               └────────┬─────────┘
+     │                        │
+     │                        │ uses
+     │                        ▼
+     │               ┌────────────────────┐
+     │               │ Task.parMap2       │
+     │               │ Task.racePair      │
+     │               └────────┬───────────┘
+     │                        │
+     ▼                        ▼
+┌──────────────────────────────────────┐
+│ Concurrent execution on scheduler     │
+│ Both tasks run simultaneously         │
+└──────────────────────────────────────┘
+```
+
 ## Code Architecture Patterns
 
 ### Task Implementation
